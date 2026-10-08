@@ -1,16 +1,16 @@
-# Correlator-Level Synthetic Multipath Injection (GPS L1 C/A)
+# Correlator-level multipath injection
 
-This fork adds a config-gated feature to the GPS L1 C/A DLL/PLL tracking block that
-injects one or more synthetic multipath rays **at the correlator level**. Re-processing a
-clean recording (e.g. a TEXBAT `.bin`) then produces feature outputs (C/N0, code /
-pseudorange bias, SQM E/P/L metrics) that carry a physically faithful, per-satellite
-multipath signature — including DLL/PLL loop feedback, because the loops react to the
-corrupted correlators before they are dumped.
+This fork supports three explicitly named injection models. Injection remains after
+correlation and before DLL/PLL, C/N0, lock metrics, and dumps. The input IQ is unchanged.
+`multipath_enable=false` allocates no extra taps and bypasses injection.
 
-When `multipath_enable=false` (the default), every injection code path is guarded and
-no extra correlator taps are allocated. Byte-identical baseline output is a validation
-requirement; it still needs to be checked against the stock build.
+| `Tracking_1C.mp_model` | Echo source | Extra correlation taps |
+|---|---|---|
+| `legacy_shifted_recording` (default) | Shifted correlations of the received recording | 3 per ray for GPS L1 C/A |
+| `template_manual` | Clean triangle with the existing manual rays | 17 total |
+| `template_itu` | Clean triangle with a saved per-PRN channel history | 17 total |
 
+<<<<<<< Updated upstream
 ## Verification status
 
 As of September 21, 2026 injection reaches the
@@ -18,198 +18,232 @@ correlators and tracking loops, but the old negative echo-tap offset produced ne
 pseudorange bias at delays of 0.15 and 0.30 chips with about 99% row retention.
 The offset is now positive in the resampler's convention. **The corrected build still
 requires the recording validation below.**
+=======
+The default preserves old configurations; **select `template_manual` explicitly to
+migrate the sweep**. The triangle modes currently accept GPS L1 C/A only. Other
+signals require their own calibrated correlation response and are rejected.
+Unknown model names and channel files supplied to a non-channel mode fail explicitly.
 
-The suspected phase defect was audited: the configured phase is added to a deterministic
-PRN-only offset, and the echo is multiplied by the full complex amplitude. No phase-path
-change was warranted by that audit. Adding pi negates the complex echo contribution at
-fixed inputs; the receiver-level sign test remains pending. The reported phase-pi runs
-at 0.30 chips retained only about 10% of rows and do not establish a phase defect.
+## What changed and why
+>>>>>>> Stashed changes
 
-## How it works
-
-For an echo `a·y[n-Δ]` (Δ = excess delay in chips), the correlation against the local
-code at base shift `s` obeys the exact autocorrelation-shift identity
+The old mode adds measured, shifted correlations, which include shifted noise,
+existing multipath, interference, and potentially spoofing. The new modes add
 
 ```
-C'(s) = Σ y'[n]·c[n-s] = C(s) + a·C(s-Δ)
+C_out(s_i) = C_rec(s_i) + A_hat * sum_j a_j * R(s_i - tau_hat - Delta_j)
+R(u) = max(1 - abs(u), 0)
 ```
 
-Here `s` denotes a local-code delay in `c[n-s]`. The implementation's shift has the
-opposite convention: the resampler adds it to the local-code index. Consequently the
-echo uses `base_shift + Δ` in the shift array. The extra correlations use the real
-multicorrelator and samples, preserving the code autocorrelation and front-end
-bandlimiting without a closed-form R(·).
+There is no extra LOS triangle. The baseline recording remains intact, and the
+echo shape is evaluated analytically. `a_j` is relative complex amplitude;
+`A_hat` is in the receiver's actual summed-correlator units, with no additional
+sample-count multiplier. This is a baseline-relative experiment: the fitted
+component is not guaranteed authentic LOS, especially in spoofed recordings.
 
-Implementation (in [dll_pll_veml_tracking.cc](src/algorithms/tracking/gnuradio_blocks/dll_pll_veml_tracking.cc)):
+The cheap proposed E/P/L amplitude-only fit is insufficient once the injected DLL
+moves away from the baseline peak. We therefore append **17 unmodified estimation
+taps at -2 through +2 chips, spaced 0.25 chip**, independent of ray count and normal
+E/P/L spacing. For every integration we search baseline delay over **[-0.75, +0.75]
+chips in 0.005-chip increments**, solving
 
-1. When injection is enabled, the correlator tap array is grown from `n_base` (3 for
-   E/P/L, 5 for VE/E/P/L/VL) to `n_base · (1 + M)`. Base taps stay at indices
-   `[0 .. n_base-1]`, so all existing discriminator / CN0 / lock-detector / dump code is
-   untouched. Ray `j`'s echo taps are appended at `[n_base + j·n_base ..]`.
-2. `update_multipath_shifts()` places each echo tap at `base_shift[i] + τ_j` and is
-   refreshed every integration (the base spacing narrows when the loop goes to extended
-   integration). The single existing `Carrier_wipeoff_multicorrelator_resampler()` call
-   fills all taps in one pass, reusing the same carrier wipe-off.
-
-   **Units:** the shift array is in *local-code-replica-sample* units — chips scaled by
-   `d_code_samples_per_chip` (the replica's samples-per-chip: **1** for GPS L1 C/A, 2/12
-   for Gal. E1 CBOC). This is a code-domain quantity, **not** the RF sample rate
-   (~24.44 samples/chip @ 25 Msps); the resampler maps it to RF samples via
-   `code_phase_step_chips`. The base taps use the identical convention
-   (`-early_late_space_chips · d_code_samples_per_chip`), so the echo delay is expressed the
-   same way: `τ_code_units = delay_chips · d_code_samples_per_chip`. **No ÷24.44 conversion
-   is involved anywhere.**
-3. `apply_multipath_injection()` computes each ray's complex amplitude for the current
-   integration,
-
-   ```
-   a_j = amp_j · exp( i·( phase_j + prn_phase + 2π · diff_doppler_hz_j · t_abs ) )
-   ```
-
-   and combines the echo taps into the base taps in place **before** the discriminators run:
-
-   ```
-   corr_out[i] += Σ_j a_j · corr_out[n_base + j·n_base + i]
-   ```
-
-   - `t_abs = nitems_read(0) / fs` is **absolute recording time** (samples from file start),
-     so the onset boundary `t_abs ≥ mp_onset_s` is the **same for every PRN**. A per-channel
-     time-since-acquisition clock is deliberately *not* used for the onset, because PRNs
-     acquire at different times and that would stagger the clean → dirty boundary; the
-     downstream scaler fitting assumes one consistent boundary in recording time.
-   - `prn_phase` is a deterministic per-PRN initial-phase offset (golden-ratio
-     low-discrepancy in PRN). It decorrelates the fading across satellites even in
-     "global params" mode — otherwise every channel shares `phase` + `diff_doppler` and
-     fades in unison, an unphysically coherent common-mode signature.
-   - Injection is additionally gated on `!pull_in_transitory` (this channel is locked), so
-     the pre-onset segment is clean per channel.
-
-The differential-Doppler term makes `a_j` evolve across integrations, producing fading at
-the feature rate. The ray's carrier offset is carried entirely by `a_j`; no extra carrier
-rotation is applied to the echo taps (that would double-count the wipe-off).
-
-## Config keys
-
-All keys are prefixed with the tracking role (`Tracking_1C.` for GPS L1 C/A) and read in
-[dll_pll_conf.cc](src/algorithms/tracking/libs/dll_pll_conf.cc).
-
-```ini
-Tracking_1C.multipath_enable=false      ; master switch; false => byte-identical to baseline
-Tracking_1C.mp_num_rays=1               ; number of synthetic rays M
-Tracking_1C.mp_onset_s=120              ; inject only after this tracking time [s] (post pull-in)
-
-; per-ray keys, index 0 .. M-1:
-Tracking_1C.mp_delay_chips_0=0.5        ; excess delay [chips]  (sensitive L1 band ~0.1..1.5)
-Tracking_1C.mp_amp_0=0.5                ; signed relative amplitude / MDR (-1..1; sign flips phase 0<->pi)
-Tracking_1C.mp_phase_rad_0=0.0          ; initial carrier phase [rad]
-Tracking_1C.mp_diff_doppler_hz_0=2.0    ; fading rate [Hz] (a few Hz .. tens of Hz)
-
-; optional, reserved for the realistic-channel extension (see below):
-Tracking_1C.mp_cir_file=                ; path to an ITU-R P.681 CIR time series
+```
+A_hat(tau) = sum(conj(r_i(tau)) * z_i) / sum(abs(r_i(tau))^2)
 ```
 
-Defaults when a per-ray key is omitted: `delay=0.5`, `amp=0.5`, `phase=0.0`,
-`diff_doppler=2.0`. A second ray uses the `_1` suffix, etc. **The resolved per-ray
-parameters are logged (and printed) once per channel at `start_tracking`**, so a mistyped
-key that silently falls back to a default does not pass unnoticed — check that line against
-your intended config.
+and minimizing residual energy. The helper retains complex conjugation so a future
+complex calibrated response can use the same amplitude-fit and echo-add interfaces.
+The runtime delay search currently uses the triangle only.
 
-### Minimal example
+The search estimates displacement relative to the current prompt, rather than
+anchoring the baseline to it. Both sides of every admissible triangle peak lie in
+the estimation bank. This is a bounded local baseline estimator, not an independent
+uninjected tracking loop: motion beyond the search window, strong interference,
+and template mismatch can still invalidate or bias it. Three base taps plus 17
+estimation taps cost more than the legacy one-ray case; the cost is independent of
+ray count. Grid fitting also adds CPU work and requires receiver-level profiling.
 
-Append to the `Tracking_1C` block of, e.g.,
-[gnss-sdr_GPS_L1_ishort.conf](conf/File_input/GPS/gnss-sdr_GPS_L1_ishort.conf) (the
-`short` + `Ishort_To_Complex` layout matches the TEXBAT `.bin` format):
+The resampler uses `code_index = floor(code_phase + shift - remnant)`. The explicit
+conversion is **mathematical delay = -shift / local_code_samples_per_chip**. A positive
+excess delay moves the echo to a larger mathematical delay. Do not infer its sign
+from the receiver's E/L pointer names. RF samples/chip are not used in this conversion.
+
+## Fit, lock, timing, and failure policy
+
+Template estimation runs before onset, without mutating its tap bank. Every fit
+requires finite data/amplitude, nonzero template/data energy, a minimum strictly
+inside the search window, and acceptable normalized squared residual. A previously
+accepted fit also imposes a continuity limit in prompt-relative coordinates.
+Defaults are `mp_fit_max_residual=0.25` and `mp_fit_max_step_chips=0.10` per correlation
+interval. These are initial operating thresholds, not validated SNR-independent
+constants: inspect fit coverage and residuals on the intended recording before
+interpreting detector scores.
+
+Injection requires pull-in completion, zero current lock-failure counters, and the
+previously available C/N0 and carrier-lock estimates meeting receiver thresholds.
+It is suspended for an invalid fit/channel or nonfinite/overflowing addition.
+No previous amplitude or channel is held. A rejected fit or lock failure clears
+the continuity reference, allowing a subsequent valid fit to recover; diagnostics
+expose this suspension. Reacquisition resets estimator state and invalid counts.
+All output values are computed before any are committed, preventing partial updates.
+
+Onset compares **integration start time** (`nitems_read(0)/fs`) against `mp_onset_s`.
+An integration straddling onset remains clean. Channel/phase time uses absolute
+recording time at the **midpoint** of the actual correlation call, whose duration is
+`vector_length/fs`; it does not restart at onset or acquisition. Extended tracking
+accumulates these individual calls downstream. There is no onset ramp or amplitude
+smoothing. A constant navigation-bit sign is carried by the complex fitted amplitude;
+transitions within a correlation call and residual-carrier effects are not modeled
+explicitly and remain validation requirements.
+
+## Manual-template configuration
 
 ```ini
 Tracking_1C.multipath_enable=true
+Tracking_1C.mp_model=template_manual
 Tracking_1C.mp_num_rays=1
 Tracking_1C.mp_onset_s=120
-Tracking_1C.mp_delay_chips_0=0.5
+Tracking_1C.mp_delay_chips_0=0.30
 Tracking_1C.mp_amp_0=0.5
 Tracking_1C.mp_phase_rad_0=0.0
 Tracking_1C.mp_diff_doppler_hz_0=2.0
+Tracking_1C.mp_fit_max_residual=0.25
+Tracking_1C.mp_fit_max_step_chips=0.10
+Tracking_1C.mp_diagnostics_file=./mp_fit
 ```
 
-## Validation
+Manual rays retain the original golden-ratio PRN offset:
+`theta_p = 2*pi*frac(0.6180339887498949*p)`. This is a deterministic phase choice,
+not a generator of independent physical channels. For a truly in-phase static ray
+on PRN p, configure `mp_phase_rad_0=-theta_p` and `mp_diff_doppler_hz_0=0`.
 
-Regenerate the disabled reference with the **same binary** used for injected runs.
-Match pseudorange by epoch and PRN and subtract that reference. Report per-PRN results
-and row retention as well as constellation summaries. One L1 C/A chip is 293.0525 m.
-Do not use `code_error_chips` as the envelope: it is the DLL residual, driven toward
-zero by the loop even when the tracked code phase has a steady bias. The downstream
-`SPIRAL/multipath_sweep/envelope.py` provides `--coverage`, `--per-prn` and `--diagnose`.
+The template manual weight is
 
-Required recording checks:
+```
+amp * exp(i*(phase + theta_p + 2*pi*fd*t_mid)) * sin(pi*fd*T)/(pi*fd*T)
+```
 
-1. **Disabled == stock.** Compare dumps from `multipath_enable=false` with a stock-build
-   run on the same recording; require byte-identical output.
-2. **Delay sign.** With one static ray (`mp_amp=0.5`, `mp_diff_doppler=0`, `mp_phase=0`,
-   `mp_onset_s=120`), require positive pseudorange bias at 0.15 and 0.30 chips, the
-   uncensored points in the handoff (about 99% retention).
-3. **Envelope endpoints.** Require approximately zero bias at zero delay and again
-   at 1.20–1.50 chips.
-4. **Phase inversion.** Compare phase 0 and pi at **0.15 chips**, checking retention
-   in both runs. Require opposite bias signs; heavily censored 0.30/0.50-chip runs
-   cannot establish this result.
-5. **Repeatability.** Repeat an identical enabled configuration and recording. Require
-   identical satellite sets and per-PRN pseudorange differences of zero. The deterministic
-   phase offset alone does not establish receiver-level reproducibility.
+with the sinc limit 1 at zero. It integrates differential Doppler over the dwell
+under a constant baseline carrier/data approximation. Legacy arithmetic remains
+unchanged and evaluates phase at the interval start without this sinc factor.
 
-Static rays can produce inconsistent constant biases across satellites, leading to
-PVT rejection and downstream row loss. Surviving rows select smaller biases: the
-reported 0.082-chip peak at 0.50 chips with 19% retention is a lower bound, not model
-validation. A trustworthy static-ray peak is not required. Fading at 2 Hz restores
-coverage in the reported runs, but averages the steady bias away and cannot replace
-the static envelope test. PRN-set drift, especially before onset, remains unresolved;
-do not attribute it to satellite visibility or declare it fixed by the delay correction.
+Ray defaults remain delay 0.5 chip, amplitude 0.5, phase 0, Doppler 2 Hz; `_1`, `_2`,
+etc. select additional rays. Delays must be nonnegative and all values finite.
+Signed amplitudes remain allowed. At most 64 rays are accepted. Zero manual rays
+disable injection; zero gains leave fixed-input correlator outputs exactly unchanged.
 
-Also check lock/CN0, fading in E/P/L at about 2 Hz, and pre-onset feature agreement.
+## Saved-channel (`template_itu`) adapter
 
-### Delay arithmetic (L1 C/A @ 25 Msps)
+This implements an input adapter, **not an ITU-R P.681 channel generator or a claim
+of ITU conformance**. Supply a realization from a separately pinned and validated
+physical-statistical model. Archive its generator/version, scenario, motion,
+satellite geometry, seed, phase reference, CSV hash, and normalization interval.
+The SPIRAL manifest/runner/provenance code is outside this receiver change and must
+emit these settings and keep results partitioned by injection model.
 
-1 chip = 293.05 m; 1 sample = 40 ns = 0.04093 chips ≈ 12.29 m; ≈ 24.44 **RF** samples/chip
-(distinct from the local-code replica's `d_code_samples_per_chip` = 1, see the Units note).
-The 0.1–1.5 chip band ≈ 30–440 m ≈ 2.4–36.6 RF samples.
+```ini
+Tracking_1C.multipath_enable=true
+Tracking_1C.mp_model=template_itu
+Tracking_1C.mp_num_rays=32
+Tracking_1C.mp_cir_file=/path/to/saved_channel.csv
+Tracking_1C.mp_onset_s=120
+Tracking_1C.mp_itu_los_floor=0.000001
+Tracking_1C.mp_itu_max_gap_s=0.1
+Tracking_1C.mp_itu_scale=1.0
+Tracking_1C.mp_diagnostics_file=./itu_fit
+```
 
-## Physical-fidelity caveats (deliberate trade-offs)
+`mp_num_rays` is the maximum reflected-path count per PRN/epoch in this mode;
+manual per-ray keys are ignored. The mandatory adapter header and columns are:
 
-These are known, accepted approximations — documented so they are not surprises:
+```csv
+# gnss-sdr-cir-v1 absolute_delay_s absolute_complex_gain phase_complete recording_time_s
+time_s,prn,path_id,is_los,delay_s,gain_real,gain_imag
+0,3,0,1,0.001,1,0
+0,3,1,0,0.0010003,0.3,0.2
+0.1,3,0,1,0.001,1,0
+0.1,3,1,0,0.0010003,0.31,0.19
+```
 
-- **The echo duplicates thermal noise.** The identity echoes `a·y[n−Δ]` where `y` is
-  signal **plus** front-end noise, so a scaled copy of the noise is injected too, whereas a
-  real echo only reflects the signal `x(θ)`. At MDR 0.5 that is ≈ `α²` = 25 % extra noise
-  on the echo path — a minor, slightly *pessimistic* C/N0 effect. It is the unavoidable
-  price of reusing the real correlator for an exact code/bandlimiting shape.
-- **`a_j` is held constant across each integration dwell.** Fine at 1 ms / low fading rate.
-  At 20 ms extended integration with `fd` approaching tens of Hz, the intra-dwell phase
-  drift (~1 rad) is no longer negligible; the model slightly under-represents fading-induced
-  correlation loss within a dwell. Low priority for the first (single-ray, ~2 Hz) study.
-- **Global params still echo each channel's own PRN.** "Global (shared-across-PRN)" means
-  the *scalar parameters* (delay/amp/phase/fd) are shared; each channel still correlates and
-  echoes **its own PRN's** signal (codes are quasi-orthogonal, so only that PRN's echo
-  correlates). This is **not** a single Route-A global echo added to the raw input. Per-PRN
-  initial phase is additionally decorrelated (see `prn_phase` above).
+This short example covers only 0 to 0.1 seconds; production files must cover the
+actual experiment, including onset. Times are recording seconds, delays are
+absolute seconds, and complex gains already include propagation/carrier phase
+and differential Doppler. Rows must be sorted strictly by **(PRN, time, path_id)**,
+with no duplicates, GPS PRNs 1..32, nonnegative integer path IDs, exactly one LOS
+row at each epoch, at least two epochs per PRN, and no negative excess delays.
+Nonfinite values, malformed rows, unsupported headers, or ray-limit violations
+reject the file at construction.
 
-## Realistic-channel extension (reserved, not yet implemented)
+For each valid PRN/time, the adapter linearly interpolates **complex Cartesian
+gains** and absolute delays between adjacent epochs with matching path IDs/LOS
+flags, then computes `Delta=(tau_j-tau_LOS)*1023000` and `a=g_j/g_LOS`.
+The LOS is excluded from the injected sum. There is **no extra golden-ratio phase,
+Doppler rotation, or carrier phase derived from delay**.
 
-For an ITU-R P.681 (DLR Lehner–Steingass land-mobile) CIR-driven variant, the injection
-core is unchanged: only the source of `{τ_j, a_j}` changes. A thin driver keyed off
-`mp_cir_file` would, each integration, look up the current CIR taps for this channel's PRN
-at `t_abs`, map each tap to `(τ_j, a_j)`, and feed the same combine step. The tap-array
-augmentation, `update_multipath_shifts()`, and `apply_multipath_injection()` are designed
-to be reused as-is.
+Cartesian interpolation requires sufficiently dense generator output; it can reduce
+magnitudes between rotating endpoints and is not phase-unwrapped interpolation.
+Endpoint coefficients must use a consistent carrier reference. A topology change
+suspends its interval; encode births/deaths with explicit zero-gain endpoint rows
+and stable IDs to interpolate a transition. IDs must retain their physical meaning.
 
-## Build
+Missing PRNs, before-file/after-file times, excessive gaps, and weak LOS suspend
+injection. The LOS-floor test also checks the minimum gain along the interpolated
+complex segment, preventing a hidden zero crossing between nonzero endpoints.
+A correlation interval must fit inside one interpolation segment; cross-segment
+intervals suspend. Its relative ray delay variation must be <=0.01 chip and complex
+gain variation <=10% of midpoint magnitude, bounding the midpoint approximation.
+These restrictions and the configured update interval must be checked against the
+actual generator. The reader never silently continues the last channel beyond EOF.
 
-GNSS-SDR must be recompiled and the resulting `gnss-sdr` binary shipped to the deployment
-(which runs a prebuilt binary). From a configured build tree:
+This mode retains the recorded LOS/background. It does not recreate modeled LOS
+attenuation or blockage: weak/blocked modeled LOS invalidates additive-relative
+injection, rather than scaling the recorded noise or dividing by a clamped LOS.
+
+`mp_itu_scale=1` preserves native relative gains. A different finite nonnegative
+value is one **fixed scale for the saved realization**, preserving its fading.
+For controlled-SMR runs, calculate it externally from a declared interval-average
+nominal ray power: `sqrt(10^(-SMR_target/10)/Pbar)`. Reject zero-power realizations for
+finite target SMR. The receiver does no instantaneous normalization. Report nominal
+SMR from `-10*log10(sum(abs(a_j)^2))`; this is not instantaneous coherent power.
+
+## Diagnostics and validation
+
+Template modes require `mp_diagnostics_file`; each channel writes
+`<prefix>.ch<N>.csv`. Use a new prefix/directory for each run. Parent directories must
+exist. The file is opened once per receiver channel and contains PRN, midpoint time,
+model, status, complex A, fitted delay, normalized residual, ray power, invalid count,
+C/N0, carrier lock, fit/channel validity, and effective rays as
+`delay_chips:gain_real:gain_imag:path_id;...`. Manual path IDs are -1 (configured order).
+Failure to open or write diagnostics fails explicitly. Startup logs record resolved
+parameters, model, template/search version, limits, channel path, and fixed scale.
+
+The estimate uses noisy received correlations, so injected echoes have correlated
+estimation uncertainty. They avoid copying whole shifted noise correlations;
+they are not noise-independent. Ideal-triangle mismatch, front-end filtering,
+existing multipath/spoofing, and transitions remain limitations.
+
+Standalone tests (no GNU Radio or recording required):
 
 ```sh
-cmake --build build -j$(nproc) --target gnss-sdr
+g++ -std=c++17 -O2 -Wall -Wextra \
+  -I src/algorithms/tracking/libs -I src/core/system_parameters \
+  mp_injection_test/test_mp_injection.cc -o /tmp/test_mp_injection
+/tmp/test_mp_injection
+# Alternatively:
+cmake -S mp_injection_test -B /tmp/mp-test-build
+cmake --build /tmp/mp-test-build
+ctest --test-dir /tmp/mp-test-build --output-on-failure
 ```
 
-## Files changed
+`mp_injection_test/run_in_colab.py` now uploads all four required sources, including
+`mp_channel.h`, and runs optimized and sanitizer builds. Tests cover legacy weights,
+complex LS/conjugation, displaced peaks, fit failure/continuity, no-op/overflow,
+Doppler time integration, correlated-noise Monte Carlo, channel validation, and an
+independent sampled C/A correlation check including both delay signs and complex
+phases. That reference uses the scalar resampler indexing equation; it does not run
+the linked VOLK/GNU Radio block or reproduce front-end filtering.
 
+<<<<<<< Updated upstream
 - [src/algorithms/tracking/libs/dll_pll_conf.h](src/algorithms/tracking/libs/dll_pll_conf.h) /
   [.cc](src/algorithms/tracking/libs/dll_pll_conf.cc) — new config fields + parser.
 - [src/algorithms/tracking/gnuradio_blocks/dll_pll_veml_tracking.h](src/algorithms/tracking/gnuradio_blocks/dll_pll_veml_tracking.h) /
@@ -219,3 +253,12 @@ cmake --build build -j$(nproc) --target gnss-sdr
 The adapter chain (`GpsL1CaDllPllTracking` → `BaseDllPllTracking` →
 `Dll_Pll_Conf::SetFromConfiguration`) needs no change; the new keys are read generically
 for any tracking role.
+=======
+Before interpreting detector scores, build the full receiver and run same-binary
+clean, legacy, manual-template, and channel-template references. Audit onset,
+lock/fit coverage, estimator displacement under feedback, bit transitions, residual
+Doppler, extended integration, and calibrated-template mismatch. Retain row coverage
+and per-PRN diagnostics. Do not expect a pi phase flip to exactly negate nonlinear
+DLL bias, and do not treat whole-flowgraph bitwise reproducibility as established
+by fixed-input tests. Keep historical shifted-recording results separately labeled.
+>>>>>>> Stashed changes

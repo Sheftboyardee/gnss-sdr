@@ -91,14 +91,21 @@ public:
     /* Synthetic multipath injection (correlator-level).
      * When mp_enable == false, tracking is byte-identical to the baseline.
      * See MULTIPATH_INJECTION_README.md for the config keys and physics. */
+    std::string mp_model{"legacy_shifted_recording"};
+    double mp_fit_max_residual{0.25}; // SSE / unmodified estimation-bank energy
+    double mp_fit_max_step_chips{0.10}; // continuity gate per correlation interval
+    double mp_itu_los_floor{1e-6};
+    double mp_itu_max_gap_s{0.1};
+    double mp_itu_scale{1.0}; // fixed realization scale; 1 = native-relative
+    std::string mp_diagnostics_file{}; // required for template modes; channel suffix added
     bool mp_enable{false};             // master switch
-    uint32_t mp_num_rays{0U};          // number of synthetic multipath rays M
-    double mp_onset_s{0.0};            // inject only after this tracking time [s] (post pull-in)
+    uint32_t mp_num_rays{0U};          // manual ray count; channel-file maximum in template_itu
+    double mp_onset_s{0.0};            // inject only after this recording time [s] (post pull-in)
     std::vector<double> mp_delay_chips;      // per-ray excess delay [chips]
     std::vector<double> mp_amp;              // per-ray signed relative amplitude (MDR)
     std::vector<double> mp_phase_rad;        // per-ray initial carrier phase [rad]
     std::vector<double> mp_diff_doppler_hz;  // per-ray differential Doppler / fading rate [Hz]
-    std::string mp_cir_file{};               // optional ITU-R P.681 CIR time series (reserved, see README)
+    std::string mp_cir_file{};               // versioned saved-channel adapter file (template_itu)
 };
 
 

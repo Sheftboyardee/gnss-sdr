@@ -18,6 +18,8 @@
 #include "dll_pll_conf.h"
 #include "gnss_sdr_flags.h"
 #include "item_type_helpers.h"
+#include <cmath>
+#include <stdexcept>
 
 #if USE_GLOG_AND_GFLAGS
 #include <glog/logging.h>
@@ -160,22 +162,51 @@ void Dll_Pll_Conf::SetFromConfiguration(const ConfigurationInterface *configurat
     mp_enable = configuration->property(role + ".multipath_enable", mp_enable);
     if (mp_enable)
         {
+            mp_model = configuration->property(role + ".mp_model", mp_model);
+            if (mp_model != "legacy_shifted_recording" && mp_model != "template_manual" && mp_model != "template_itu")
+                throw std::invalid_argument("Unknown mp_model: " + mp_model);
+            mp_fit_max_residual = configuration->property(role + ".mp_fit_max_residual", mp_fit_max_residual);
+            mp_fit_max_step_chips = configuration->property(role + ".mp_fit_max_step_chips", mp_fit_max_step_chips);
+            mp_itu_los_floor = configuration->property(role + ".mp_itu_los_floor", mp_itu_los_floor);
+            mp_itu_max_gap_s = configuration->property(role + ".mp_itu_max_gap_s", mp_itu_max_gap_s);
+            mp_itu_scale = configuration->property(role + ".mp_itu_scale", mp_itu_scale);
+            mp_diagnostics_file = configuration->property(role + ".mp_diagnostics_file", mp_diagnostics_file);
             mp_num_rays = configuration->property(role + ".mp_num_rays", 1U);
+            if (mp_num_rays > 64U) throw std::invalid_argument("mp_num_rays exceeds 64");
             mp_onset_s = configuration->property(role + ".mp_onset_s", mp_onset_s);
             mp_cir_file = configuration->property(role + ".mp_cir_file", mp_cir_file);
+            if (!std::isfinite(mp_onset_s) || mp_onset_s < 0.0)
+                throw std::invalid_argument("Invalid mp_onset_s");
+            if (mp_model != "template_itu" && !mp_cir_file.empty())
+                throw std::invalid_argument("mp_cir_file requires mp_model=template_itu");
+            if (mp_model != "legacy_shifted_recording")
+                {
+                    if (!std::isfinite(mp_fit_max_residual) || mp_fit_max_residual <= 0.0 || mp_fit_max_residual >= 1.0 ||
+                        !std::isfinite(mp_fit_max_step_chips) || mp_fit_max_step_chips <= 0.0 || mp_fit_max_step_chips > 0.75 ||
+                        mp_diagnostics_file.empty())
+                        throw std::invalid_argument("Template mode requires valid fit limits and mp_diagnostics_file");
+                }
+            if (mp_model == "template_itu" && (mp_cir_file.empty() ||
+                !std::isfinite(mp_itu_los_floor) || mp_itu_los_floor <= 0.0 ||
+                !std::isfinite(mp_itu_max_gap_s) || mp_itu_max_gap_s <= 0.0 ||
+                !std::isfinite(mp_itu_scale) || mp_itu_scale < 0.0))
+                throw std::invalid_argument("Invalid template_itu channel settings");
             mp_delay_chips.clear();
             mp_amp.clear();
             mp_phase_rad.clear();
             mp_diff_doppler_hz.clear();
-            for (uint32_t j = 0; j < mp_num_rays; j++)
+            for (uint32_t j = 0; j < mp_num_rays && mp_model != "template_itu"; j++)
                 {
                     const std::string idx = std::to_string(j);
                     mp_delay_chips.push_back(configuration->property(role + ".mp_delay_chips_" + idx, 0.5));
                     mp_amp.push_back(configuration->property(role + ".mp_amp_" + idx, 0.5));
                     mp_phase_rad.push_back(configuration->property(role + ".mp_phase_rad_" + idx, 0.0));
                     mp_diff_doppler_hz.push_back(configuration->property(role + ".mp_diff_doppler_hz_" + idx, 2.0));
+                    if (!std::isfinite(mp_delay_chips.back()) || mp_delay_chips.back() < 0.0 ||
+                        !std::isfinite(mp_amp.back()) || !std::isfinite(mp_phase_rad.back()) || !std::isfinite(mp_diff_doppler_hz.back()))
+                        throw std::invalid_argument("Invalid multipath ray " + idx);
                 }
-            if (mp_num_rays == 0)
+            if (mp_num_rays == 0 && mp_model != "template_itu")
                 {
                     mp_enable = false;
                 }

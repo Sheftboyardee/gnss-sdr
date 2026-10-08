@@ -35,6 +35,8 @@ set(TRACKING_LIB_HEADERS
     tracking_discriminators.h
     tracking_FLL_PLL_filter.h
     tracking_loop_filter.h
+    mp_injection.h
+    mp_channel.h
     dll_pll_conf.h
     kf_conf.h
     bayesian_estimation.h

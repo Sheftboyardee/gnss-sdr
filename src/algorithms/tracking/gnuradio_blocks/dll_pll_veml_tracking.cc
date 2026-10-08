@@ -33,6 +33,7 @@
 #include "Galileo_E5b.h"
 #include "Galileo_E6.h"
 #include "MATH_CONSTANTS.h"
+#include "mp_injection.h"
 #include "beidou_b1i_signal_replica.h"
 #include "beidou_b3i_signal_replica.h"
 #include "galileo_e1_signal_replica.h"
@@ -60,6 +61,7 @@
 #include <array>
 #include <cmath>      // for fmod, round, floor
 #include <complex>    // for polar (multipath injection)
+#include <stdexcept>
 #include <exception>  // for exception
 #include <iostream>   // for cout, cerr
 #include <map>
@@ -620,16 +622,27 @@ dll_pll_veml_tracking::dll_pll_veml_tracking(const Dll_Pll_Conf &conf_)
             d_n_correlator_taps = 3;
         }
 
-    // Synthetic multipath injection: augment the tap array with n_base extra taps per ray.
+    // Legacy mode appends measured echo taps; template modes append a fixed estimation bank.
     // Base taps stay at indices [0 .. n_base-1] so all existing discriminator/CN0/lock/dump
-    // code is untouched; the extra echo taps are appended at [n_base ..].
+    // code is untouched; auxiliary taps are appended at [n_base ..].
     d_mp_n_base = d_n_correlator_taps;
     d_mp_num_rays = static_cast<int32_t>(d_trk_parameters.mp_num_rays);
-    d_mp_enable = d_trk_parameters.mp_enable && (d_mp_num_rays > 0);
+    d_mp_enable = d_trk_parameters.mp_enable && (d_mp_num_rays > 0 || d_trk_parameters.mp_model == "template_itu");
     int32_t n_taps_total = d_n_correlator_taps;
     if (d_mp_enable)
         {
-            n_taps_total = d_mp_n_base * (1 + d_mp_num_rays);
+            if (d_trk_parameters.mp_model == "legacy_shifted_recording")
+                n_taps_total = d_mp_n_base * (1 + d_mp_num_rays);
+            else
+                {
+                    // The ideal BPSK triangle is supported only for GPS L1 C/A here.
+                    if (d_trk_parameters.system != 'G' || std::string(d_trk_parameters.signal) != "1C")
+                        throw std::invalid_argument("Template multipath currently supports GPS L1 C/A only");
+                    d_mp_estimation_coordinates = mp_injection::estimation_coordinates();
+                    n_taps_total = d_mp_n_base + static_cast<int32_t>(d_mp_estimation_coordinates.size());
+                    if (d_trk_parameters.mp_model == "template_itu")
+                        d_mp_channel.load(d_trk_parameters.mp_cir_file, d_trk_parameters.mp_num_rays);
+                }
         }
 
     d_correlator_outs = volk_gnsssdr::vector<gr_complex>(n_taps_total);
@@ -804,6 +817,15 @@ void dll_pll_veml_tracking::msg_handler_telemetry_to_trk(const pmt::pmt_t &msg)
 void dll_pll_veml_tracking::start_tracking()
 {
     gr::thread::scoped_lock l(d_setlock);
+    d_mp_previous_fit_valid = false;
+    d_mp_invalid_count = 0;
+    if (d_mp_enable && d_trk_parameters.mp_model != "legacy_shifted_recording" && !d_mp_diagnostics.is_open())
+        {
+            d_mp_diagnostics.open(d_trk_parameters.mp_diagnostics_file + ".ch" + std::to_string(d_channel) + ".csv");
+            if (!d_mp_diagnostics) throw std::runtime_error("Cannot open multipath diagnostics file");
+            d_mp_diagnostics.precision(17);
+            d_mp_diagnostics << "time_mid_s,prn,model,status,A_real,A_imag,delay_chips,relative_sse,ray_power,invalid_count,cn0_db_hz,carrier_lock,fit_valid,channel_valid,rays_delay_re_im_id\n";
+        }
     // correct the code phase according to the delay between acq and trk
     d_acq_code_phase_samples = d_acquisition_gnss_synchro->Acq_delay_samples;
     d_acq_carrier_doppler_hz = d_acquisition_gnss_synchro->Acq_doppler_hz;
@@ -1088,13 +1110,21 @@ void dll_pll_veml_tracking::start_tracking()
                                  " (PRN " + std::to_string(d_acquisition_gnss_synchro->PRN) + "): onset=" +
                                  std::to_string(d_trk_parameters.mp_onset_s) + " s [absolute recording time], rays=" +
                                  std::to_string(d_mp_num_rays);
-            for (int32_t j = 0; j < d_mp_num_rays; j++)
+            for (int32_t j = 0; j < d_mp_num_rays && d_trk_parameters.mp_model != "template_itu"; j++)
                 {
                     mp_msg += " | ray" + std::to_string(j) + ": delay=" + std::to_string(d_trk_parameters.mp_delay_chips[j]) +
                               " chips, amp=" + std::to_string(d_trk_parameters.mp_amp[j]) + ", phase=" +
                               std::to_string(d_trk_parameters.mp_phase_rad[j]) + " rad, fd=" +
                               std::to_string(d_trk_parameters.mp_diff_doppler_hz[j]) + " Hz";
                 }
+            mp_msg += " | model=" + d_trk_parameters.mp_model;
+            if (d_trk_parameters.mp_model != "legacy_shifted_recording")
+                mp_msg += " template=triangle-v1 fit_bank=17x0.25chips window=+-0.75chips step=0.005chips"
+                      " residual_limit=" + std::to_string(d_trk_parameters.mp_fit_max_residual) +
+                      " continuity_limit=" + std::to_string(d_trk_parameters.mp_fit_max_step_chips) +
+                      " cir=" + d_trk_parameters.mp_cir_file + " scale=" + std::to_string(d_trk_parameters.mp_itu_scale) +
+                      " los_floor=" + std::to_string(d_trk_parameters.mp_itu_los_floor) +
+                      " max_gap_s=" + std::to_string(d_trk_parameters.mp_itu_max_gap_s);
             LOG(INFO) << mp_msg;
             std::cout << mp_msg << '\n';
         }
@@ -1309,6 +1339,13 @@ void dll_pll_veml_tracking::do_correlation_step(const gr_complex *input_samples)
 // Shifts are stored in local-code-sample units (chips * samples_per_chip).
 void dll_pll_veml_tracking::update_multipath_shifts()
 {
+    if (d_trk_parameters.mp_model != "legacy_shifted_recording")
+        {
+            for (size_t i = 0; i < d_mp_estimation_coordinates.size(); ++i)
+                d_local_code_shift_chips[d_mp_n_base + i] =
+                    static_cast<float>(-d_mp_estimation_coordinates[i] * d_code_samples_per_chip);
+            return;
+        }
     // IMPORTANT (units): d_local_code_shift_chips holds shifts in *local-code-replica-sample*
     // units, i.e. chips scaled by d_code_samples_per_chip (the replica's samples-per-chip:
     // 1 for GPS L1 C/A, 2/12 for Gal. E1 CBOC). It is NOT the RF sample rate (~24.44
@@ -1338,6 +1375,79 @@ void dll_pll_veml_tracking::update_multipath_shifts()
 // ray amplitude, initial phase and slow fading (differential Doppler) via t_now.
 void dll_pll_veml_tracking::apply_multipath_injection()
 {
+    if (d_trk_parameters.mp_model != "legacy_shifted_recording")
+        {
+            const double start = static_cast<double>(this->nitems_read(0)) / d_trk_parameters.fs_in;
+            const double duration = static_cast<double>(d_trk_parameters.vector_length) / d_trk_parameters.fs_in;
+            const double midpoint = start + 0.5 * duration;
+            const int32_t prn = static_cast<int32_t>(d_acquisition_gnss_synchro->PRN);
+            // This bank is never modified by injection. It shares the loop's frame,
+            // so fit its moving baseline peak rather than assuming prompt == LOS.
+            const auto fit = mp_injection::fit_triangle(d_correlator_outs.data() + d_mp_n_base,
+                d_mp_estimation_coordinates, d_trk_parameters.mp_fit_max_residual,
+                d_mp_previous_fit_valid, d_mp_previous_delay, d_trk_parameters.mp_fit_max_step_chips);
+            const bool locked = !d_pull_in_transitory && d_carrier_lock_fail_counter == 0 &&
+                d_code_lock_fail_counter == 0 && std::isfinite(d_CN0_SNV_dB_Hz) &&
+                d_CN0_SNV_dB_Hz >= d_trk_parameters.cn0_min &&
+                std::isfinite(d_carrier_lock_test) && d_carrier_lock_test >= d_carrier_lock_threshold;
+            // No stale amplitude hold. A rejected fit also clears continuity so a
+            // later valid fit can recover; every suspended integration is logged.
+            d_mp_previous_fit_valid = fit.valid && locked;
+            if (d_mp_previous_fit_valid) d_mp_previous_delay = fit.delay_chips;
+            std::vector<mp_injection::Ray> rays;
+            bool channel_valid = true;
+            if (d_trk_parameters.mp_model == "template_manual")
+                {
+                    for (int32_t j = 0; j < d_mp_num_rays; ++j)
+                        rays.push_back({d_trk_parameters.mp_delay_chips[j],
+                            mp_injection::manual_weight(d_trk_parameters.mp_amp[j], d_trk_parameters.mp_phase_rad[j],
+                                d_trk_parameters.mp_diff_doppler_hz[j], prn, midpoint, duration)});
+                }
+            else
+                {
+                    // Nominal GPS C/A chip rate converts physical seconds; never
+                    // substitute RF samples/chip or the DLL's biased code NCO.
+                    const auto sample = [&](double t, std::vector<mp_injection::Ray>& out, double half_interval) {
+                        return d_mp_channel.sample(prn, t, 1023000.0, d_trk_parameters.mp_itu_los_floor,
+                            d_trk_parameters.mp_itu_max_gap_s, d_trk_parameters.mp_itu_scale, out, half_interval);
+                    };
+                    std::vector<mp_injection::Ray> first, last;
+                    channel_valid = sample(midpoint, rays, 0.5 * duration) && sample(start, first, 0.0) && sample(start + duration, last, 0.0);
+                    channel_valid = channel_valid && first.size() == rays.size() && last.size() == rays.size();
+                    // Guard the midpoint approximation against rapid path changes.
+                    if (channel_valid)
+                        for (size_t j = 0; j < rays.size(); ++j)
+                            channel_valid = channel_valid && first[j].path_id == rays[j].path_id && last[j].path_id == rays[j].path_id &&
+                                std::abs(first[j].delay_chips - last[j].delay_chips) <= 0.01 &&
+                                std::abs(first[j].gain - last[j].gain) <= 0.1 * std::max(1e-12, std::abs(rays[j].gain));
+                }
+            double power = 0.0;
+            for (const auto& ray : rays) power += std::norm(ray.gain);
+            std::string status = "injected";
+            if (!locked) status = "unlocked";
+            else if (!fit.valid) status = "invalid_fit";
+            else if (!channel_valid) status = "invalid_channel";
+            else if (start < d_trk_parameters.mp_onset_s) status = "pre_onset";
+            else
+                {
+                    std::vector<double> coordinates;
+                    for (int32_t i = 0; i < d_mp_n_base; ++i)
+                        coordinates.push_back(mp_injection::delay_coordinate(d_local_code_shift_chips[i], d_code_samples_per_chip));
+                    if (!mp_injection::add_template(d_correlator_outs.data(), coordinates, fit, rays, mp_injection::triangle))
+                        status = "invalid_addition";
+                }
+            if (status != "injected" && status != "pre_onset") ++d_mp_invalid_count;
+            d_mp_diagnostics << midpoint << ',' << prn << ',' << d_trk_parameters.mp_model << ',' << status << ','
+                << fit.amplitude.real() << ',' << fit.amplitude.imag() << ',' << fit.delay_chips << ','
+                << fit.residual << ',' << power << ',' << d_mp_invalid_count << ',' << d_CN0_SNV_dB_Hz << ','
+                << d_carrier_lock_test << ',' << fit.valid << ',' << channel_valid << ',';
+            for (const auto& ray : rays)
+                d_mp_diagnostics << ray.delay_chips << ':' << ray.gain.real() << ':' << ray.gain.imag() << ':' << ray.path_id << ';';
+            d_mp_diagnostics << '\n';
+            if (!d_mp_diagnostics) throw std::runtime_error("Multipath diagnostic write failed");
+            return;
+        }
+
     // Gate 1 (per-channel): require this channel to be past pull-in, so the loop is locked
     // and the pre-onset segment is clean.
     if (d_pull_in_transitory)
@@ -1356,27 +1466,20 @@ void dll_pll_veml_tracking::apply_multipath_injection()
             return;
         }
 
-    // Decorrelate the fading across satellites even in "global params" mode: give each PRN a
-    // deterministic initial-phase offset (golden-ratio low-discrepancy sequence). Without
-    // this, every channel shares diff_doppler + initial phase and fades in unison, which
-    // reads as a common-mode (oscillator/clock-like) effect rather than independent
-    // per-satellite multipath. Deterministic in PRN => reproducible across runs.
-    const double prn_phase = TWO_PI * std::fmod(0.6180339887498949 * static_cast<double>(d_acquisition_gnss_synchro->PRN), 1.0);
-
-    for (int32_t i = 0; i < d_mp_n_base; i++)
-        {
-            gr_complex accu = d_correlator_outs[i];
-            for (int32_t j = 0; j < d_mp_num_rays; j++)
-                {
-                    const double amp = d_trk_parameters.mp_amp[j];
-                    // a_j evolves across integrations (fading) via the differential-Doppler
-                    // term on the shared absolute clock; the PRN offset decorrelates channels.
-                    const double phase = d_trk_parameters.mp_phase_rad[j] + prn_phase + TWO_PI * d_trk_parameters.mp_diff_doppler_hz[j] * t_abs;
-                    const gr_complex a_j = static_cast<gr_complex>(amp * std::polar(1.0, phase));
-                    accu += a_j * d_correlator_outs[d_mp_n_base + j * d_mp_n_base + i];
-                }
-            d_correlator_outs[i] = accu;
-        }
+    // The per-ray complex weight and the combine step live in mp_injection.h so
+    // they can be unit-tested at fixed inputs (mp_injection_test/). They cannot
+    // be validated end to end: the DLL uses the noncoherent envelope
+    // discriminator, so the tracked code bias depends on cos(theta) and need not
+    // invert when mp_phase_rad goes 0 -> pi. See that header for the derivation.
+    //
+    // combine() also applies the deterministic per-PRN initial-phase offset that
+    // keeps satellites from fading in unison. Being a pure function of PRN, it is
+    // reproducible across runs - and it is ADDED to the configured phase, so
+    // mp_phase_rad = 0 is not an in-phase echo on any satellite.
+    mp_injection::combine(d_correlator_outs.data(), d_mp_n_base, d_mp_num_rays,
+        d_trk_parameters.mp_amp, d_trk_parameters.mp_phase_rad,
+        d_trk_parameters.mp_diff_doppler_hz,
+        static_cast<int32_t>(d_acquisition_gnss_synchro->PRN), t_abs);
 }
 
 

@@ -24,6 +24,7 @@
 #include "dll_pll_conf.h"
 #include "exponential_smoother.h"
 #include "gnss_block_interface.h"
+#include "mp_channel.h"
 #include "gnss_time.h"  // for timetags produced by File_Timestamp_Signal_Source
 #include "tow_to_trk.h"
 #include "tracking_FLL_PLL_filter.h"  // for PLL/FLL filter
@@ -206,6 +207,12 @@ private:
     int32_t d_code_length_chips;
 
     // Synthetic multipath injection (correlator-level). See MULTIPATH_INJECTION_README.md
+    mp_injection::Channel d_mp_channel;
+    std::vector<double> d_mp_estimation_coordinates;
+    bool d_mp_previous_fit_valid{false};
+    double d_mp_previous_delay{0.0};
+    uint64_t d_mp_invalid_count{0};
+    std::ofstream d_mp_diagnostics;
     bool d_mp_enable;      // true only when mp_enable && mp_num_rays > 0
     int32_t d_mp_num_rays;
     int32_t d_mp_n_base;   // number of base (E/P/L or VE/E/P/L/VL) taps

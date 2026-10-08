@@ -1,0 +1,202 @@
+\documentclass[11pt]{article}
+\usepackage[margin=0.9in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath}
+\usepackage{booktabs,tabularx}
+\usepackage{parskip}
+\usepackage[hidelinks]{hyperref}
+\emergencystretch=2em
+\setlength{\parindent}{0pt}
+
+\title{\vspace{-2.5em}Testing GNSS Detectors with Synthetic Multipath\\
+\large How the receiver is modified and what we have learned}
+\author{}
+\date{23 September 2026}
+
+\begin{document}
+\maketitle
+\vspace{-2em}
+
+\section*{Purpose}
+
+A GNSS receiver can receive both a satellite's direct signal and a reflected copy
+from a building or the ground. The reflection arrives later and combines with the
+direct signal. This is \textbf{multipath}: an ordinary propagation effect that can
+distort the receiver's timing and signal-quality measurements.
+
+We are testing whether this distortion makes spoofing detectors raise false alarms
+on benign signals or miss actual spoofing. The experiment reprocesses recorded data
+with controlled synthetic echoes in a modified GNSS-SDR receiver, then scores the
+resulting features with the existing detectors. The detectors are not retrained.
+
+\section*{Exactly where multipath enters}
+
+\textbf{The echo is added inside each satellite's tracking channel, after correlation
+and before the tracking loops use the results.} The recording itself is unchanged.
+
+To track a satellite, the receiver compares the incoming samples with a local copy of
+that satellite's ranging code. Each comparison produces a complex correlation value:
+its magnitude describes the strength of the match, and its angle carries phase
+information. GPS L1 C/A tracking uses three comparisons, called \textbf{Early,
+Prompt and Late}, around its current timing estimate. These are the base ``taps.''
+
+\begin{center}
+\fbox{\begin{minipage}{0.91\linewidth}
+\centering
+Recorded samples for a satellite's tracking channel\\[3pt]
+$\downarrow$\\[3pt]
+Compute Early / Prompt / Late \textbf{and extra echo taps}\\[3pt]
+$\downarrow$\\[3pt]
+\textbf{Injection: add weighted echo taps to Early / Prompt / Late}\\[3pt]
+$\downarrow$\\[3pt]
+Tracking loops and signal-quality estimates\\[3pt]
+$\downarrow$\\[3pt]
+Receiver measurements $\longrightarrow$ detector features
+\end{minipage}}
+\end{center}
+
+For each synthetic echo, the receiver computes three additional correlations at
+shifted code positions. It rotates and scales these values, then adds them to the
+corresponding base taps. One echo therefore uses six taps in total; two use nine.
+The same input samples and carrier removal are shared across these correlations.
+
+The code-timing loop (DLL) and carrier-phase loop (PLL) then respond to the modified
+values. Their corrections affect the next tracking step. This preserves feedback:
+the experiment changes the measurements the receiver tracks, rather than merely
+editing its final feature table. Signal-strength and lock estimates also see the
+modified taps.
+
+\section*{What an echo controls}
+
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Parameter & Meaning \\
+\midrule
+Delay & How much later the echo arrives. One GPS L1 C/A code chip corresponds to
+about 293 m of extra path length; 0.30 chips is about 88 m. This is the echo's
+path difference, not the receiver's resulting range error. \\
+Amplitude & Echo strength relative to the direct signal. An amplitude of 0.5
+corresponds to one-quarter of its power. \\
+Phase & How the echo combines with the direct signal, reinforcing or cancelling
+parts of the correlation. A fixed satellite-specific offset is added. \\
+Differential Doppler & How fast the relative phase changes. At 2 Hz it cycles
+twice per second; at 0 Hz the configured echo is static. \\
+\bottomrule
+\end{tabularx}
+
+\section*{Implementation details that matter}
+
+For base tap $i$ and echo $j$, the implemented operation is
+\[
+ C_i^{\mathrm{out}} = C_i^{\mathrm{base}} + \sum_j a_j(t)\,C_{j,i}^{\mathrm{echo}},
+ \qquad
+ a_j(t)=\alpha_j e^{\mathrm{i}(\phi_j+\theta_{\mathrm{PRN}}+2\pi f_{d,j}t)}.
+\]
+Here $\alpha_j$, $\phi_j$ and $f_{d,j}$ are the configured amplitude, phase and
+differential Doppler. PRN identifies the satellite; $\theta_{\mathrm{PRN}}$ is a
+deterministic offset that prevents every satellite's echo from fading in unison.
+Consequently, a configured phase of zero does not mean an in-phase echo for every
+satellite.
+
+\textbf{Tap placement.} The echo taps use
+$s_{j,i}=s_i+\tau_j$, where $\tau_j$ is the excess delay in chips for GPS L1 C/A.
+The plus sign follows this implementation's convention: the resampler adds the
+shift to the local-code index. It represents the delayed echo contribution without
+delaying the input sample buffer. The default base positions are
+$(-0.25,0,+0.25)$ chips, giving 0.50-chip Early-to-Late separation. Configured narrow
+tracking can change these positions; the echo taps follow the current spacing.
+
+\textbf{Onset.} Combining is enabled only when multipath is switched on, the channel
+is past its initial pull-in period, and the input-stream time has reached the
+configured onset. Time is samples consumed divided by sampling rate, not time
+since that satellite was acquired. Before the gate opens, echo contributions are
+not added; this alone does not prove identical outputs across separate runs.
+
+\textbf{Code location.} In the tracking block
+\path{src/algorithms/tracking/gnuradio_blocks/dll_pll_veml_tracking.cc},
+\texttt{do\_correlation\_step()} updates the shifts, computes the correlations and
+calls \texttt{apply\_multipath\_injection()}. The gates remain there; the shared
+weight and combine functions are in \path{src/algorithms/tracking/libs/mp_injection.h}.
+
+\textbf{Scope.} This is a controlled correlator-level approximation. It does not
+simulate reflected signals during acquisition or a complete propagation environment.
+Reusing recorded correlations also reuses their noise, and each echo weight is held
+constant within an integration interval.
+
+\section*{What has been checked}
+
+\textbf{The delay-sign error was corrected.} The original extra taps used a negative
+offset. Changing it to positive reversed the measured range-bias trend in the
+reported recording tests. The resulting apparent-range change is measured against
+an injection-disabled run of the same binary, matching satellite and epoch.
+
+\textbf{Phase is applied as a complex weight.} The standalone tests exercise the
+same helper called by tracking. They check phase inversion, preservation of the
+imaginary component, ray/tap indexing and Doppler rotation. The session record
+reports eight tests and 818 checks passing in optimized and sanitizer builds.
+These establish fixed-input arithmetic behavior, not complete receiver correctness.
+
+Changing phase by $\pi$ negates the injected complex contribution, but need not
+negate the final range bias: the code loop compares correlation \emph{magnitudes},
+which respond nonlinearly to the sum. Failure of a simple bias-sign-flip test is
+therefore insufficient evidence of a phase implementation bug.
+
+\textbf{The range measurement pipeline was repaired.} Earlier exports discarded
+rows without a valid position/clock solution, even though range measurements were
+available. A separate \texttt{\_env.csv} export removes that dependency. Coverage
+must still be measured. Shared integer-millisecond timing offsets are handled
+separately from satellite-specific bias; detector scoring excludes these range-only
+exports because they omit required detector features.
+
+\section*{Current results and their limits}
+
+The session record reports the following on a 440-second \texttt{cleanStatic}
+recording, with onset at 120 seconds, one static echo and amplitude 0.5:
+
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Echo delay & Reported range bias & Matched-row retention \\
+\midrule
+0.30 chips & 0.0820 chips (24.0 m) & Approximately 100\% \\
+0.50 chips & 0.0896 chips (26.2 m) & Approximately 100\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Across satellites, bias correlates strongly with the cosine of the effective echo
+phase ($r=0.960$ and $0.988$ for these delays). This supports a phase-dependent
+receiver response. A fit across a small set of satellites is not a complete phase
+sweep, and its slope and intercept do not by themselves isolate physical components
+of the bias.
+
+Detector results are preliminary. One energy-model variant's false-alarm rate rose
+to 15.0\% and 30.9\% at the two static delays, against a 5\% target. Some spoofing
+scenarios also lost detection performance. The pattern challenges the original
+explanation that multipath only hides unusually smooth spoofing trajectories;
+it does not yet establish a general mechanism or generalize to other detectors.
+
+Repeatability remains an open issue. The session record reports stable satellite
+median biases but substantial differences at individual epochs between repeated
+injected runs. The cause has not been established. In particular, a deterministic
+PRN phase offset does not make the full receiver deterministic, and physical
+multipath alone does not explain why identical software inputs produce different
+outputs. Effects on derived detector features also need checking.
+
+\section*{Next steps}
+\begin{enumerate}
+\item Repeat representative injected runs and report uncertainty in both receiver
+      measurements and detector scores.
+\item Compare per-satellite phase responses with predictions for the actual
+      discriminator and active tap spacing.
+\item Run dedicated fading-echo tests (for example, 2 Hz) to assess detector
+      performance beyond the static echoes used for range-bias measurements.
+\end{enumerate}
+
+\small
+\textit{Evidence note.} Numerical results and test-run outcomes above are taken
+from the 23 September session report; the underlying datasets and logs were not
+reanalyzed for this update. The description of injection placement was checked
+against the current source code.
+
+\end{document}
