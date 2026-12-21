@@ -40,6 +40,7 @@
 
 #include "MATH_CONSTANTS.h"
 #include <algorithm>
+#include <cstddef>
 #include <limits>
 #include <cmath>
 #include <complex>
@@ -233,6 +234,114 @@ inline bool add_template(std::complex<float>* outputs, const std::vector<double>
         }
     std::copy(result.begin(), result.end(), outputs);
     return true;
+}
+
+/*
+ * O20 delay smoothing ("absolute_ll").
+ *
+ * The fitted delay d_k is the LOS peak relative to the loop's code phase. The
+ * echo pulls the DLL, so that relative position genuinely moves; smoothing it
+ * in the loop frame would lag that motion. Instead the LOS ARRIVAL TIME in the
+ * recording is smoothed (smooth for a static recording) and the loop's own
+ * epoch time is subtracted again, so DLL motion passes through exactly and only
+ * fit noise is filtered.
+ *
+ * Loop code-epoch time. The resampler (volk_gnsssdr_32f_xn_resampler_32f_xn)
+ * evaluates the local code at index floor(step*n + shift - rem). For the prompt
+ * (shift 0) the index wraps to 0, i.e. the code epoch, at n = rem/step samples
+ * AFTER the block start. With rem in code samples and step in code samples per
+ * input sample, rem/step input samples = rem_code_phase_samples. Hence
+ *     e_k = start_k + rem_code_phase_samples_k / fs      (start_k in seconds).
+ */
+inline double loop_epoch_time(double start_s, double rem_code_phase_samples, double fs)
+{
+    return start_s + rem_code_phase_samples / fs;
+}
+
+// Consecutive, unwrapped code-epoch index: each step rounds the elapsed time in
+// nominal code periods individually, so slow code-Doppler drift never slips it.
+inline int64_t next_epoch_index(bool have_previous, int64_t previous_index,
+    double previous_epoch_s, double epoch_s, double code_period_s)
+{
+    if (!have_previous) return 0;
+    return previous_index + static_cast<int64_t>(std::llround((epoch_s - previous_epoch_s) / code_period_s));
+}
+
+class DelaySmoother
+{
+public:
+    // Fixed for O20: W = 0.2 s, >= 100 points spanning >= 0.1 s, reset on a gap > 50 ms.
+    static constexpr double window_s = 0.2;
+    static constexpr size_t min_points = 100;
+    static constexpr double min_span_s = 0.1;
+    static constexpr double max_gap_s = 0.05;
+
+    void reset() { points_.clear(); }
+    size_t size() const { return points_.size(); }
+
+    // r = residual LOS arrival: (e_k - n_k*T) + d_k / chip_rate, seconds; t = e_k.
+    void add(double t, int64_t n, double r)
+    {
+        if (!points_.empty() && (t - points_.back().t > max_gap_s || t <= points_.back().t)) points_.clear();
+        points_.push_back({t, n, r});
+        prune(t);
+    }
+
+    // Drop points older than the window relative to t (also used when the
+    // current fit is not added).
+    void prune(double t)
+    {
+        size_t first = 0;
+        while (first < points_.size() && points_[first].t < t - window_s) ++first;
+        if (first) points_.erase(points_.begin(), points_.begin() + static_cast<std::ptrdiff_t>(first));
+    }
+
+    // Local-linear LS of r on n over the window, evaluated at n_eval. Centred.
+    bool predict(int64_t n_eval, double t_eval, double& r_hat) const
+    {
+        if (points_.size() < min_points) return false;
+        if (points_.back().t - points_.front().t < min_span_s) return false;
+        if (t_eval - points_.back().t > max_gap_s) return false;
+        double mn = 0.0, mr = 0.0;
+        const auto n0 = points_.front().n;
+        for (const auto& p : points_)
+            {
+                mn += static_cast<double>(p.n - n0);
+                mr += p.r;
+            }
+        mn /= static_cast<double>(points_.size());
+        mr /= static_cast<double>(points_.size());
+        double sxx = 0.0, sxy = 0.0;
+        for (const auto& p : points_)
+            {
+                const double x = static_cast<double>(p.n - n0) - mn;
+                sxx += x * x;
+                sxy += x * (p.r - mr);
+            }
+        if (!(sxx > 0.0)) return false;
+        r_hat = mr + (sxy / sxx) * (static_cast<double>(n_eval - n0) - mn);
+        return std::isfinite(r_hat);
+    }
+
+private:
+    struct Point
+    {
+        double t;
+        int64_t n;
+        double r;
+    };
+    std::vector<Point> points_;
+};
+
+// Amplitude refit at a given (smoothed) delay on the unmodified bank, with the
+// residual gate applied to the refit.
+template <class Response>
+inline Fit refit_at(const std::complex<float>* z, const std::vector<double>& s,
+    double delay, double max_residual, Response response)
+{
+    auto fit = fit_amplitude(z, s, delay, response);
+    fit.valid = fit.valid && fit.residual <= max_residual;
+    return fit;
 }
 
 }  // namespace mp_injection

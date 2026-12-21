@@ -106,6 +106,11 @@ public:
     std::vector<double> mp_phase_rad;        // per-ray initial carrier phase [rad]
     std::vector<double> mp_diff_doppler_hz;  // per-ray differential Doppler / fading rate [Hz]
     std::string mp_cir_file{};               // versioned saved-channel adapter file (template_itu)
+    // O20 (both default to the pre-O20 behaviour; see mp_injection.h / mp_channel.h)
+    std::string mp_delay_smoother{"none"};   // none | absolute_ll (template modes)
+    std::string mp_cir_straddle{"suspend"};  // suspend | average (template_itu, unit-LOS fixed-delay CIRs)
+    double mp_trace_start_s{-1.0};           // binary per-integration trace window; off when end <= start
+    double mp_trace_end_s{-1.0};
 };
 
 

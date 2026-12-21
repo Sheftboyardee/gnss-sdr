@@ -191,6 +191,24 @@ void Dll_Pll_Conf::SetFromConfiguration(const ConfigurationInterface *configurat
                 !std::isfinite(mp_itu_max_gap_s) || mp_itu_max_gap_s <= 0.0 ||
                 !std::isfinite(mp_itu_scale) || mp_itu_scale < 0.0))
                 throw std::invalid_argument("Invalid template_itu channel settings");
+            mp_delay_smoother = configuration->property(role + ".mp_delay_smoother", mp_delay_smoother);
+            mp_cir_straddle = configuration->property(role + ".mp_cir_straddle", mp_cir_straddle);
+            mp_trace_start_s = configuration->property(role + ".mp_trace_start_s", mp_trace_start_s);
+            mp_trace_end_s = configuration->property(role + ".mp_trace_end_s", mp_trace_end_s);
+            if (mp_delay_smoother != "none" && mp_delay_smoother != "absolute_ll")
+                throw std::invalid_argument("Unknown mp_delay_smoother: " + mp_delay_smoother);
+            if (mp_cir_straddle != "suspend" && mp_cir_straddle != "average")
+                throw std::invalid_argument("Unknown mp_cir_straddle: " + mp_cir_straddle);
+            if (mp_delay_smoother != "none" && mp_model == "legacy_shifted_recording")
+                throw std::invalid_argument("mp_delay_smoother requires a template mp_model");
+            if (mp_delay_smoother != "none" && extend_correlation_symbols != 1)
+                throw std::invalid_argument("mp_delay_smoother requires extend_correlation_symbols=1");
+            if (mp_cir_straddle != "suspend" && mp_model != "template_itu")
+                throw std::invalid_argument("mp_cir_straddle requires mp_model=template_itu");
+            if (!std::isfinite(mp_trace_start_s) || !std::isfinite(mp_trace_end_s))
+                throw std::invalid_argument("Invalid mp_trace window");
+            if (mp_trace_end_s > mp_trace_start_s && mp_model == "legacy_shifted_recording")
+                throw std::invalid_argument("mp_trace requires a template mp_model");
             mp_delay_chips.clear();
             mp_amp.clear();
             mp_phase_rad.clear();

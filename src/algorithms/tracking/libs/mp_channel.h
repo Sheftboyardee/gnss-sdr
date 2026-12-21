@@ -145,6 +145,87 @@ public:
                 }
         return true;
     }
+
+    // O20 scope of `average`: every PRN's LOS gain is exactly 1+0j and every
+    // path's delay is constant over the whole history. Only then is the
+    // duration-weighted mean of piece-midpoint gains the exact integration mean
+    // of the per-ray contribution (gain linear in time, tap response fixed).
+    bool unit_los_fixed_delays() const
+    {
+        for (const auto& prn : histories_)
+            {
+                std::map<int, double> delay;
+                for (const auto& epoch : prn.second)
+                    for (const auto& path : epoch.second)
+                        {
+                            if (path.second.los && path.second.gain != std::complex<double>(1.0, 0.0)) return false;
+                            const auto found = delay.find(path.first);
+                            if (found == delay.end())
+                                delay.emplace(path.first, path.second.delay_s);
+                            else if (found->second != path.second.delay_s)
+                                return false;
+                        }
+            }
+        return true;
+    }
+
+    // Integration mean over [t0, t1]: split at every epoch strictly inside,
+    // sample each piece at its midpoint (exact for piecewise-linear gains) and
+    // weight by piece length. One piece returns sample() unchanged, bit for bit.
+    // Suspends (false) on a topology change between pieces or any sample failure.
+    bool average(int prn, double t0, double t1, double chip_rate, double los_floor,
+        double max_gap, double scale, std::vector<Ray>& rays, bool& straddled) const
+    {
+        rays.clear();
+        straddled = false;
+        if (!std::isfinite(t0) || !std::isfinite(t1) || !(t1 > t0)) return false;
+        const auto found = histories_.find(prn);
+        if (found == histories_.end()) return false;
+        std::vector<double> cuts{t0};
+        for (auto it = found->second.upper_bound(t0); it != found->second.end() && it->first < t1; ++it)
+            cuts.push_back(it->first);
+        cuts.push_back(t1);
+        if (cuts.size() == 2)
+            {
+                // No knot strictly inside. Identical to sample() whenever that
+                // succeeds; if it fails only because t0 or t1 sits exactly on a
+                // knot (1-ulp overshoot of mid +- half), half 0 is exact here.
+                if (sample(prn, 0.5 * (t0 + t1), chip_rate, los_floor, max_gap, scale, rays, 0.5 * (t1 - t0))) return true;
+                return sample(prn, 0.5 * (t0 + t1), chip_rate, los_floor, max_gap, scale, rays, 0.0);
+            }
+        straddled = true;
+        std::vector<Ray> piece;
+        std::vector<std::complex<double>> gain;
+        std::vector<double> delay;
+        std::vector<int> ids;
+        for (size_t k = 0; k + 1 < cuts.size(); ++k)
+            {
+                const double a = cuts[k], b = cuts[k + 1], w = (b - a) / (t1 - t0);
+                // Pieces lie inside one CIR interval by construction (cuts are the
+                // knots). half_interval 0 avoids a 1-ulp rejection at the knot.
+                if (!sample(prn, 0.5 * (a + b), chip_rate, los_floor, max_gap, scale, piece, 0.0)) return false;
+                if (k == 0)
+                    {
+                        gain.assign(piece.size(), {});
+                        delay.assign(piece.size(), 0.0);
+                        for (const auto& r : piece) ids.push_back(r.path_id);
+                    }
+                if (piece.size() != ids.size()) return false;
+                for (size_t j = 0; j < piece.size(); ++j)
+                    {
+                        if (piece[j].path_id != ids[j]) return false;
+                        gain[j] += w * piece[j].gain;
+                        delay[j] += w * piece[j].delay_chips;
+                    }
+            }
+        for (size_t j = 0; j < ids.size(); ++j)
+            {
+                Ray ray{delay[j], gain[j], ids[j]};
+                if (!std::isfinite(ray.delay_chips) || ray.delay_chips < 0.0 || !finite(ray.gain)) return false;
+                rays.push_back(ray);
+            }
+        return true;
+    }
 };
 } // namespace mp_injection
 #endif

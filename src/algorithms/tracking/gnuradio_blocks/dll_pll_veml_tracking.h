@@ -216,6 +216,16 @@ private:
     bool d_mp_enable;      // true only when mp_enable && mp_num_rays > 0
     int32_t d_mp_num_rays;
     int32_t d_mp_n_base;   // number of base (E/P/L or VE/E/P/L/VL) taps
+    // O20: delay smoothing in the recording frame, CIR-epoch averaging, trace
+    mp_injection::DelaySmoother d_mp_smoother;
+    bool d_mp_have_epoch{false};
+    int64_t d_mp_epoch_index{0};
+    double d_mp_epoch_s{0.0};
+    std::ofstream d_mp_trace;
+    std::ofstream d_mp_settings;
+    void write_mp_trace(double start, double duration, double midpoint, int32_t prn, int32_t status, bool straddled,
+        bool locked, const mp_injection::Fit& raw, const mp_injection::Fit& used, double epoch_s, int64_t epoch_index,
+        const std::vector<mp_injection::Ray>& rays, const std::vector<gr_complex>& pre, const std::vector<double>& coordinates);
 
     uint32_t d_channel;
     uint32_t d_secondary_code_length;

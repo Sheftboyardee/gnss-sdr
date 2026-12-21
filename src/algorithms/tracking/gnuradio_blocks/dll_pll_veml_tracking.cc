@@ -642,6 +642,9 @@ dll_pll_veml_tracking::dll_pll_veml_tracking(const Dll_Pll_Conf &conf_)
                     n_taps_total = d_mp_n_base + static_cast<int32_t>(d_mp_estimation_coordinates.size());
                     if (d_trk_parameters.mp_model == "template_itu")
                         d_mp_channel.load(d_trk_parameters.mp_cir_file, d_trk_parameters.mp_num_rays);
+                    // O20 scope: averaging is exact only for unit-LOS, fixed-delay channels.
+                    if (d_trk_parameters.mp_cir_straddle == "average" && !d_mp_channel.unit_los_fixed_delays())
+                        throw std::invalid_argument("mp_cir_straddle=average requires unit LOS gain and fixed path delays");
                 }
         }
 
@@ -824,7 +827,45 @@ void dll_pll_veml_tracking::start_tracking()
             d_mp_diagnostics.open(d_trk_parameters.mp_diagnostics_file + ".ch" + std::to_string(d_channel) + ".csv");
             if (!d_mp_diagnostics) throw std::runtime_error("Cannot open multipath diagnostics file");
             d_mp_diagnostics.precision(17);
-            d_mp_diagnostics << "time_mid_s,prn,model,status,A_real,A_imag,delay_chips,relative_sse,ray_power,invalid_count,cn0_db_hz,carrier_lock,fit_valid,channel_valid,rays_delay_re_im_id\n";
+            d_mp_diagnostics << "time_mid_s,prn,model,status,A_real,A_imag,delay_chips,relative_sse,ray_power,invalid_count,cn0_db_hz,carrier_lock,fit_valid,channel_valid,rays_delay_re_im_id,delay_used_chips,A_used_real,A_used_imag,smoother_n,straddled\n";
+            // O20 activation record: the parsed settings, one line per start_tracking.
+            d_mp_settings.open(d_trk_parameters.mp_diagnostics_file + ".settings.ch" + std::to_string(d_channel) + ".txt");
+            if (!d_mp_settings) throw std::runtime_error("Cannot open multipath settings file");
+            if (d_trk_parameters.mp_trace_end_s > d_trk_parameters.mp_trace_start_s)
+                {
+                    d_mp_trace.open(d_trk_parameters.mp_diagnostics_file + ".trace.ch" + std::to_string(d_channel) + ".bin", std::ios::binary);
+                    if (!d_mp_trace) throw std::runtime_error("Cannot open multipath trace file");
+                    std::string fields = "t_start,duration,t_mid,prn,status,straddled,locked,raw_valid,raw_delay,raw_A_re,raw_A_im,raw_resid,"
+                                         "used_valid,used_delay,used_A_re,used_A_im,used_resid,smoother_n,rem_samples,epoch_s,epoch_index,"
+                                         "cn0_prev,carrier_lock_test,n_rays";
+                    for (int j = 0; j < 4; ++j)
+                        for (const char* f : {"delay", "g_re", "g_im", "id"}) fields += ",ray" + std::to_string(j) + "_" + f;
+                    for (const char* kind : {"pre", "post"})
+                        for (int32_t i = 0; i < d_mp_n_base; ++i) fields += std::string(",") + kind + std::to_string(i) + "_re," + kind + std::to_string(i) + "_im";
+                    for (int32_t i = 0; i < d_mp_n_base; ++i) fields += ",coord" + std::to_string(i);
+                    for (size_t i = 0; i < d_mp_estimation_coordinates.size(); ++i) fields += ",bank" + std::to_string(i) + "_re,bank" + std::to_string(i) + "_im";
+                    d_mp_trace << "mp-trace-v1 fields=" << fields << '\n';
+                }
+        }
+    d_mp_smoother.reset();
+    d_mp_have_epoch = false;
+    d_mp_epoch_index = 0;
+    if (d_mp_settings.is_open())
+        {
+            d_mp_settings.precision(17);
+            d_mp_settings << "channel=" << d_channel << " prn=" << d_acquisition_gnss_synchro->PRN
+                          << " model=" << d_trk_parameters.mp_model
+                          << " delay_smoother=" << d_trk_parameters.mp_delay_smoother
+                          << " smoother_window_s=" << mp_injection::DelaySmoother::window_s
+                          << " cir_straddle=" << d_trk_parameters.mp_cir_straddle
+                          << " trace_start_s=" << d_trk_parameters.mp_trace_start_s
+                          << " trace_end_s=" << d_trk_parameters.mp_trace_end_s
+                          << " fit_max_residual=" << d_trk_parameters.mp_fit_max_residual
+                          << " fit_max_step_chips=" << d_trk_parameters.mp_fit_max_step_chips
+                          << " onset_s=" << d_trk_parameters.mp_onset_s
+                          << " cir=" << d_trk_parameters.mp_cir_file
+                          << " extend_correlation_symbols=" << d_trk_parameters.extend_correlation_symbols << '\n';
+            d_mp_settings.flush();
         }
     // correct the code phase according to the delay between acq and trk
     d_acq_code_phase_samples = d_acquisition_gnss_synchro->Acq_delay_samples;
@@ -1124,7 +1165,9 @@ void dll_pll_veml_tracking::start_tracking()
                       " continuity_limit=" + std::to_string(d_trk_parameters.mp_fit_max_step_chips) +
                       " cir=" + d_trk_parameters.mp_cir_file + " scale=" + std::to_string(d_trk_parameters.mp_itu_scale) +
                       " los_floor=" + std::to_string(d_trk_parameters.mp_itu_los_floor) +
-                      " max_gap_s=" + std::to_string(d_trk_parameters.mp_itu_max_gap_s);
+                      " max_gap_s=" + std::to_string(d_trk_parameters.mp_itu_max_gap_s) +
+                      " delay_smoother=" + d_trk_parameters.mp_delay_smoother +
+                      " cir_straddle=" + d_trk_parameters.mp_cir_straddle;
             LOG(INFO) << mp_msg;
             std::cout << mp_msg << '\n';
         }
@@ -1394,8 +1437,39 @@ void dll_pll_veml_tracking::apply_multipath_injection()
             // later valid fit can recover; every suspended integration is logged.
             d_mp_previous_fit_valid = fit.valid && locked;
             if (d_mp_previous_fit_valid) d_mp_previous_delay = fit.delay_chips;
+
+            // O20 epoch bookkeeping (pre-correlation state; see mp_injection.h).
+            const double epoch_s = mp_injection::loop_epoch_time(start, d_rem_code_phase_samples, d_trk_parameters.fs_in);
+            const int64_t epoch_index = mp_injection::next_epoch_index(d_mp_have_epoch, d_mp_epoch_index, d_mp_epoch_s, epoch_s, d_code_period);
+            d_mp_have_epoch = true;
+            d_mp_epoch_index = epoch_index;
+            d_mp_epoch_s = epoch_s;
+            // O20 D: smoothing plus refit. Default "none" leaves `used` == `fit`.
+            const bool smooth = d_trk_parameters.mp_delay_smoother == "absolute_ll";
+            mp_injection::Fit used = fit;
+            bool smoother_ready = true;
+            if (smooth)
+                {
+                    const double chip_rate = d_code_chip_rate;  // nominal, used in both directions
+                    const double q = epoch_s - static_cast<double>(epoch_index) * d_code_period;
+                    if (!locked)
+                        d_mp_smoother.reset();
+                    else if (fit.valid)
+                        d_mp_smoother.add(epoch_s, epoch_index, q + fit.delay_chips / chip_rate);
+                    else
+                        d_mp_smoother.prune(epoch_s);
+                    double r_hat = 0.0;
+                    smoother_ready = d_mp_smoother.predict(epoch_index, epoch_s, r_hat);
+                    if (smoother_ready)
+                        used = mp_injection::refit_at(d_correlator_outs.data() + d_mp_n_base, d_mp_estimation_coordinates,
+                            (r_hat - q) * chip_rate, d_trk_parameters.mp_fit_max_residual, mp_injection::triangle);
+                    else
+                        used.valid = false;
+                }
+
             std::vector<mp_injection::Ray> rays;
             bool channel_valid = true;
+            bool straddled = false;
             if (d_trk_parameters.mp_model == "template_manual")
                 {
                     for (int32_t j = 0; j < d_mp_num_rays; ++j)
@@ -1412,7 +1486,12 @@ void dll_pll_veml_tracking::apply_multipath_injection()
                             d_trk_parameters.mp_itu_max_gap_s, d_trk_parameters.mp_itu_scale, out, half_interval);
                     };
                     std::vector<mp_injection::Ray> first, last;
-                    channel_valid = sample(midpoint, rays, 0.5 * duration) && sample(start, first, 0.0) && sample(start + duration, last, 0.0);
+                    if (d_trk_parameters.mp_cir_straddle == "average")
+                        channel_valid = d_mp_channel.average(prn, start, start + duration, 1023000.0, d_trk_parameters.mp_itu_los_floor,
+                                            d_trk_parameters.mp_itu_max_gap_s, d_trk_parameters.mp_itu_scale, rays, straddled) &&
+                                        sample(start, first, 0.0) && sample(start + duration, last, 0.0);
+                    else
+                        channel_valid = sample(midpoint, rays, 0.5 * duration) && sample(start, first, 0.0) && sample(start + duration, last, 0.0);
                     channel_valid = channel_valid && first.size() == rays.size() && last.size() == rays.size();
                     // Guard the midpoint approximation against rapid path changes.
                     if (channel_valid)
@@ -1423,17 +1502,23 @@ void dll_pll_veml_tracking::apply_multipath_injection()
                 }
             double power = 0.0;
             for (const auto& ray : rays) power += std::norm(ray.gain);
+            const bool tracing = d_mp_trace.is_open() && midpoint >= d_trk_parameters.mp_trace_start_s &&
+                                 midpoint < d_trk_parameters.mp_trace_end_s;
+            std::vector<gr_complex> pre;
+            std::vector<double> coordinates;
+            for (int32_t i = 0; i < d_mp_n_base; ++i)
+                coordinates.push_back(mp_injection::delay_coordinate(d_local_code_shift_chips[i], d_code_samples_per_chip));
+            if (tracing) pre.assign(d_correlator_outs.begin(), d_correlator_outs.begin() + d_mp_n_base);
             std::string status = "injected";
             if (!locked) status = "unlocked";
             else if (!fit.valid) status = "invalid_fit";
             else if (!channel_valid) status = "invalid_channel";
             else if (start < d_trk_parameters.mp_onset_s) status = "pre_onset";
+            else if (smooth && !smoother_ready) status = "smoother_warmup";
+            else if (smooth && !used.valid) status = "invalid_fit";
             else
                 {
-                    std::vector<double> coordinates;
-                    for (int32_t i = 0; i < d_mp_n_base; ++i)
-                        coordinates.push_back(mp_injection::delay_coordinate(d_local_code_shift_chips[i], d_code_samples_per_chip));
-                    if (!mp_injection::add_template(d_correlator_outs.data(), coordinates, fit, rays, mp_injection::triangle))
+                    if (!mp_injection::add_template(d_correlator_outs.data(), coordinates, used, rays, mp_injection::triangle))
                         status = "invalid_addition";
                 }
             if (status != "injected" && status != "pre_onset") ++d_mp_invalid_count;
@@ -1443,8 +1528,18 @@ void dll_pll_veml_tracking::apply_multipath_injection()
                 << d_carrier_lock_test << ',' << fit.valid << ',' << channel_valid << ',';
             for (const auto& ray : rays)
                 d_mp_diagnostics << ray.delay_chips << ':' << ray.gain.real() << ':' << ray.gain.imag() << ':' << ray.path_id << ';';
+            d_mp_diagnostics << ',' << used.delay_chips << ',' << used.amplitude.real() << ',' << used.amplitude.imag() << ','
+                             << d_mp_smoother.size() << ',' << straddled;
             d_mp_diagnostics << '\n';
             if (!d_mp_diagnostics) throw std::runtime_error("Multipath diagnostic write failed");
+            if (tracing)
+                {
+                    static const std::vector<std::string> names{"injected", "pre_onset", "unlocked", "invalid_fit",
+                        "invalid_channel", "invalid_addition", "smoother_warmup"};
+                    const auto code = static_cast<int32_t>(std::find(names.begin(), names.end(), status) - names.begin());
+                    write_mp_trace(start, duration, midpoint, prn, code, straddled, locked, fit, used, epoch_s, epoch_index,
+                        rays, pre, coordinates);
+                }
             return;
         }
 
@@ -1480,6 +1575,36 @@ void dll_pll_veml_tracking::apply_multipath_injection()
         d_trk_parameters.mp_amp, d_trk_parameters.mp_phase_rad,
         d_trk_parameters.mp_diff_doppler_hz,
         static_cast<int32_t>(d_acquisition_gnss_synchro->PRN), t_abs);
+}
+
+
+// O20 binary trace: one row of doubles per traced integration (little-endian).
+// Columns are named in the text header written when the file is opened.
+void dll_pll_veml_tracking::write_mp_trace(double start, double duration, double midpoint, int32_t prn, int32_t status,
+    bool straddled, bool locked, const mp_injection::Fit& raw, const mp_injection::Fit& used, double epoch_s,
+    int64_t epoch_index, const std::vector<mp_injection::Ray>& rays, const std::vector<gr_complex>& pre,
+    const std::vector<double>& coordinates)
+{
+    std::vector<double> row{start, duration, midpoint, static_cast<double>(prn), static_cast<double>(status),
+        straddled ? 1.0 : 0.0, locked ? 1.0 : 0.0,
+        raw.valid ? 1.0 : 0.0, raw.delay_chips, raw.amplitude.real(), raw.amplitude.imag(), raw.residual,
+        used.valid ? 1.0 : 0.0, used.delay_chips, used.amplitude.real(), used.amplitude.imag(), used.residual,
+        static_cast<double>(d_mp_smoother.size()), d_rem_code_phase_samples, epoch_s, static_cast<double>(epoch_index),
+        static_cast<double>(d_CN0_SNV_dB_Hz), static_cast<double>(d_carrier_lock_test), static_cast<double>(rays.size())};
+    for (size_t j = 0; j < 4; ++j)
+        {
+            if (j < rays.size())
+                row.insert(row.end(), {rays[j].delay_chips, rays[j].gain.real(), rays[j].gain.imag(), static_cast<double>(rays[j].path_id)});
+            else
+                row.insert(row.end(), {std::nan(""), std::nan(""), std::nan(""), -1.0});
+        }
+    for (int32_t i = 0; i < d_mp_n_base; ++i) row.insert(row.end(), {pre[i].real(), pre[i].imag()});
+    for (int32_t i = 0; i < d_mp_n_base; ++i) row.insert(row.end(), {d_correlator_outs[i].real(), d_correlator_outs[i].imag()});
+    for (int32_t i = 0; i < d_mp_n_base; ++i) row.push_back(coordinates[i]);
+    for (size_t i = 0; i < d_mp_estimation_coordinates.size(); ++i)
+        row.insert(row.end(), {d_correlator_outs[d_mp_n_base + i].real(), d_correlator_outs[d_mp_n_base + i].imag()});
+    d_mp_trace.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size() * sizeof(double)));
+    if (!d_mp_trace) throw std::runtime_error("Multipath trace write failed");
 }
 
 
